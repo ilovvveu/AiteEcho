@@ -79,7 +79,11 @@ async function brokenHandshake(mode: 'reset' | 'silent') {
 async function trustedChild(config: ReturnType<typeof loadConfig>, count = 1) {
   const directory = await mkdtemp(path.join(tmpdir(), 'qq-pre-send-tls-'));
   const ca = path.join(directory, 'synthetic-local-ca.pem'); await writeFile(ca, cert);
-  const result = await promisify(execFile)(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+  // The fixtures listen only on IPv4. Keep localhost for certificate validation,
+  // but avoid an unrelated IPv6 connection attempt in this child process.
+  const result = await promisify(execFile)(process.execPath, [
+    '--dns-result-order=ipv4first', '--no-network-family-autoselection',
+    '--import', 'tsx', '--input-type=module', '-e', `
     import { loadConfig } from './src/config/index.ts';
     import { Diagnostics } from './src/infra/diagnostics.ts';
     import { DirectApiBridge } from './src/agents/direct/bridge.ts';
@@ -104,11 +108,11 @@ describe('explicit local proxy fallback', () => {
   it.each(['reset', 'silent'] as const)('recovers a real TLS %s before API submission with only one POST', async mode => {
     const f = await setup('ok', true), broken = await brokenHandshake(mode);
     f.config.ai.direct.baseUrl = `https://localhost:${broken.port}/v1`;
-    // Allow localhost IPv6/IPv4 selection and parallel-suite scheduling to finish
+    // Allow parallel-suite scheduling to finish
     // before asserting a TLS-stage failure rather than a TCP-stage timeout.
     f.config.ai.direct.connectTimeoutMs = 1000; f.config.ai.direct.firstByteTimeoutMs = 500;
     const result = await trustedChild(f.config);
-    expect(result.outcomes).toEqual([{ text: 'OK' }]);
+    expect(result.outcomes, JSON.stringify(result.diagnostics.recent)).toEqual([{ text: 'OK' }]);
     expect(f.counts()).toEqual({ calls: 1, tunnels: 1 });
     expect(result.diagnostics.recent).toEqual(expect.arrayContaining([
       expect.objectContaining({ stage: 'tls', outcome: 'retry', route: 'direct', requestSubmitted: false, tlsEstablished: false }),
@@ -135,7 +139,7 @@ describe('explicit local proxy fallback', () => {
       transportState: { requestSubmitted: true, tlsEstablished: true } });
     expect(result.outcomes[1]).toEqual({ text: 'OK' });
     expect(f.counts()).toEqual({ calls: 2, tunnels: 1 });
-    expect(result.diagnostics.recent.some((e: any) => e.stage === 'route_fallback')).toBe(false);
+    expect(result.diagnostics.recent).not.toContainEqual(expect.objectContaining({ stage: 'route_fallback' }));
     expect(result.diagnostics.recent).toEqual(expect.arrayContaining([
       expect.objectContaining({ stage: 'route_preference', route: 'local_proxy' }),
     ]));

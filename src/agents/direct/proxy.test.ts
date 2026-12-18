@@ -28,7 +28,7 @@ async function listen(server: Server): Promise<number> {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   return (server.address() as { port: number }).port;
 }
-async function setup(mode: 'ok' | 'partial' | '401' | 'silent' | 'proxy503' | 'proxy407' | 'stall_once' | 'reset_once' = 'ok', tls = false) {
+async function setup(mode: 'ok' | 'partial' | '401' | 'silent' | 'proxy503' | 'proxy407' | 'stall_once' | 'reset_once' = 'ok', tls: boolean | 'inline' = false) {
   let calls = 0, tunnels = 0;
   const connectHeaders: unknown[] = [];
   const body = JSON.stringify({ status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }] });
@@ -44,12 +44,22 @@ async function setup(mode: 'ok' | 'partial' | '401' | 'silent' | 'proxy503' | 'p
     }
     res.end(body);
   };
-  const target = await listen(tls ? createTlsServer({ key, cert }, handler) : createServer(handler));
+  const targetServer = tls ? createTlsServer({ key, cert }, handler) : createServer(handler);
+  const target = await listen(targetServer);
   const proxy = createServer();
   proxy.on('connect', (req, socket, head) => {
     tunnels++; connectHeaders.push(req.headers);
     if (mode === 'silent') { socket.on('end', () => socket.destroy()); socket.resume(); return; }
     if (mode === 'proxy503' || mode === 'proxy407') { socket.end(`HTTP/1.1 ${mode === 'proxy503' ? 503 : 407} Error\r\nContent-Length: 0\r\n\r\n`); return; }
+    if (tls === 'inline') {
+      // Hand the CONNECT stream directly to the local HTTPS server. The client
+      // still negotiates TLS and verifies the certificate over the tunnel.
+      socket.on('error', () => socket.destroy());
+      if (head.length) socket.unshift(head);
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      targetServer.emit('connection', socket);
+      return;
+    }
     const upstream = connect(target, '127.0.0.1'); sockets.add(upstream);
     upstream.on('close', () => sockets.delete(upstream));
     upstream.on('error', () => socket.destroy()); socket.on('error', () => upstream.destroy());
@@ -102,13 +112,13 @@ async function trustedChild(config: ReturnType<typeof loadConfig>, count = 1) {
 }
 describe('explicit local proxy fallback', () => {
   it.each(['reset', 'silent'] as const)('recovers a real TLS %s before API submission with only one POST', async mode => {
-    const f = await setup('ok', true), broken = await brokenHandshake(mode);
+    const f = await setup('ok', 'inline'), broken = await brokenHandshake(mode);
     f.config.ai.direct.baseUrl = `https://localhost:${broken.port}/v1`;
     // Allow localhost IPv6/IPv4 selection and parallel-suite scheduling to finish
     // before asserting a TLS-stage failure rather than a TCP-stage timeout.
     f.config.ai.direct.connectTimeoutMs = 1000; f.config.ai.direct.firstByteTimeoutMs = 500;
     const result = await trustedChild(f.config);
-    expect(result.outcomes).toEqual([{ text: 'OK' }]);
+    expect(result.outcomes, JSON.stringify(result.diagnostics.recent)).toEqual([{ text: 'OK' }]);
     expect(f.counts()).toEqual({ calls: 1, tunnels: 1 });
     expect(result.diagnostics.recent).toEqual(expect.arrayContaining([
       expect.objectContaining({ stage: 'tls', outcome: 'retry', route: 'direct', requestSubmitted: false, tlsEstablished: false }),
@@ -120,7 +130,7 @@ describe('explicit local proxy fallback', () => {
     expect(observed.toString()).not.toMatch(/POST |SYNTHETIC_KEY|SYNTHETIC_QUESTION/);
   });
   it('does not start the first-byte clock or send HTTP bytes before a stalled TLS handshake', async () => {
-    const f = await setup('ok', true), broken = await brokenHandshake('silent');
+    const f = await setup('ok', 'inline'), broken = await brokenHandshake('silent');
     f.config.ai.direct.baseUrl = `https://localhost:${broken.port}/v1`;
     f.config.ai.direct.connectTimeoutMs = 500; f.config.ai.direct.firstByteTimeoutMs = 10; f.config.ai.direct.maxRetries = 0;
     const result = await trustedChild(f.config);
@@ -129,13 +139,13 @@ describe('explicit local proxy fallback', () => {
     expect(result.diagnostics.recent.some((e: any) => e.stage === 'request_submit')).toBe(false);
   });
   it.each(['stall_once', 'reset_once'] as const)('never replays a submitted HTTPS POST on %s; only the next user request changes route', async mode => {
-    const f = await setup(mode, true); f.config.ai.direct.firstByteTimeoutMs = 500;
+    const f = await setup(mode, 'inline'); f.config.ai.direct.firstByteTimeoutMs = 500;
     const result = await trustedChild(f.config, 2);
     expect(result.outcomes[0]).toMatchObject({ code: mode === 'stall_once' ? 'FIRST_BYTE_TIMEOUT' : 'ECONNRESET',
       transportState: { requestSubmitted: true, tlsEstablished: true } });
     expect(result.outcomes[1]).toEqual({ text: 'OK' });
     expect(f.counts()).toEqual({ calls: 2, tunnels: 1 });
-    expect(result.diagnostics.recent.some((e: any) => e.stage === 'route_fallback')).toBe(false);
+    expect(result.diagnostics.recent).not.toContainEqual(expect.objectContaining({ stage: 'route_fallback' }));
     expect(result.diagnostics.recent).toEqual(expect.arrayContaining([
       expect.objectContaining({ stage: 'route_preference', route: 'local_proxy' }),
     ]));
